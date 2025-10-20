@@ -15,7 +15,7 @@ export function ChatHeader() {
           </div>
         </div>
         <ThemeToggle />
-      </header>
+      </div>
     </header>
   );
 }

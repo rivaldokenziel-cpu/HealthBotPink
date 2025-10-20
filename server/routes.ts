@@ -33,7 +33,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           "X-Title": "HealthBot",
         },
         body: JSON.stringify({
-          model: "meta-llama/llama-3.1-8b-instruct:free",
+          model: "openai/gpt-3.5-turbo",
           messages: [
             {
               role: "system",
@@ -46,6 +46,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           ],
           temperature: 0.7,
           max_tokens: 1000,
+          stream: true,
         }),
       });
 
@@ -70,21 +71,61 @@ export async function registerRoutes(app: Express): Promise<Server> {
         });
       }
 
-      const data = await response.json();
-      
-      if (!data.choices || !data.choices[0] || !data.choices[0].message) {
-        return res.status(500).json({ 
-          error: "Format respons AI tidak valid" 
-        });
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+
+      const messageId = crypto.randomUUID();
+      res.write(`data: ${JSON.stringify({ type: 'start', messageId })}\n\n`);
+
+      const reader = response.body?.getReader();
+      const decoder = new TextDecoder();
+
+      if (!reader) {
+        res.write(`data: ${JSON.stringify({ type: 'error', error: 'Stream tidak tersedia' })}\n\n`);
+        res.end();
+        return;
       }
 
-      const assistantMessage = data.choices[0].message.content;
-      const messageId = crypto.randomUUID();
-
-      res.json({
-        message: assistantMessage,
-        messageId: messageId,
-      });
+      try {
+        let buffer = '';
+        
+        while (true) {
+          const { done, value } = await reader.read();
+          
+          if (done) break;
+          
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          
+          for (const line of lines) {
+            const trimmedLine = line.trim();
+            if (!trimmedLine || !trimmedLine.startsWith('data: ')) continue;
+            
+            const data = trimmedLine.slice(6);
+            if (data === '[DONE]') continue;
+            
+            try {
+              const parsed = JSON.parse(data);
+              const content = parsed.choices?.[0]?.delta?.content;
+              
+              if (content) {
+                res.write(`data: ${JSON.stringify({ type: 'content', content })}\n\n`);
+              }
+            } catch (e) {
+              console.error('Error parsing SSE data:', e);
+            }
+          }
+        }
+        
+        res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
+        res.end();
+      } catch (streamError) {
+        console.error('Stream error:', streamError);
+        res.write(`data: ${JSON.stringify({ type: 'error', error: 'Terjadi kesalahan saat streaming' })}\n\n`);
+        res.end();
+      }
     } catch (error) {
       console.error("Chat endpoint error:", error);
       res.status(500).json({ 

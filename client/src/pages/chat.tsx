@@ -25,34 +25,97 @@ export default function Chat() {
   }, [messages]);
 
   const sendMessageMutation = useMutation({
-    mutationFn: async (content: string) => {
-      const userMessage: Message = {
-        id: crypto.randomUUID(),
-        role: "user",
-        content,
-        timestamp: Date.now(),
-      };
+    mutationFn: async ({ content, skipUserMessage = false }: { content: string; skipUserMessage?: boolean }) => {
+      if (!skipUserMessage) {
+        const userMessage: Message = {
+          id: crypto.randomUUID(),
+          role: "user",
+          content,
+          timestamp: Date.now(),
+        };
 
-      setMessages((prev) => [...prev, userMessage]);
+        setMessages((prev) => [...prev, userMessage]);
+      }
+      
       setError(null);
 
-      const response = await apiRequest<{ message: string; messageId: string }>(
-        "POST",
-        "/api/chat",
-        { message: content } as ChatRequest
-      );
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ message: content }),
+      });
 
-      return response;
-    },
-    onSuccess: (data) => {
-      const assistantMessage: Message = {
-        id: data.messageId,
-        role: "assistant",
-        content: data.message,
-        timestamp: Date.now(),
-      };
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(errorData.error || "Gagal mengirim pesan");
+      }
 
-      setMessages((prev) => [...prev, assistantMessage]);
+      if (!response.body) {
+        throw new Error("Stream tidak tersedia");
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let assistantMessageId = "";
+      let assistantContent = "";
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || "";
+
+        for (const line of lines) {
+          if (!line.trim() || !line.startsWith('data: ')) continue;
+          
+          const data = line.slice(6);
+          
+          try {
+            const parsed = JSON.parse(data);
+            
+            if (parsed.type === 'error') {
+              throw new Error(parsed.error);
+            } else if (parsed.type === 'start') {
+              assistantMessageId = parsed.messageId;
+              assistantContent = "";
+              
+              const newAssistantMessage: Message = {
+                id: assistantMessageId,
+                role: "assistant",
+                content: "",
+                timestamp: Date.now(),
+              };
+              
+              setMessages((prev) => [...prev, newAssistantMessage]);
+            } else if (parsed.type === 'content' && assistantMessageId) {
+              assistantContent += parsed.content;
+              
+              setMessages((prev) => 
+                prev.map((msg) =>
+                  msg.id === assistantMessageId
+                    ? { ...msg, content: assistantContent }
+                    : msg
+                )
+              );
+            } else if (parsed.type === 'done') {
+              break;
+            }
+          } catch (e) {
+            if (e instanceof Error) {
+              if (e.message !== 'Unexpected end of JSON input') {
+                throw e;
+              }
+            }
+          }
+        }
+      }
+
+      return { messageId: assistantMessageId, message: assistantContent };
     },
     onError: (error: Error) => {
       const errorMessage =
@@ -67,7 +130,7 @@ export default function Chat() {
   });
 
   const handleSendMessage = (content: string) => {
-    sendMessageMutation.mutate(content);
+    sendMessageMutation.mutate({ content, skipUserMessage: false });
   };
 
   const handleRetry = () => {
@@ -76,7 +139,7 @@ export default function Chat() {
       .reverse()
       .find((msg) => msg.role === "user");
     if (lastUserMessage) {
-      handleSendMessage(lastUserMessage.content);
+      sendMessageMutation.mutate({ content: lastUserMessage.content, skipUserMessage: true });
     }
   };
 
